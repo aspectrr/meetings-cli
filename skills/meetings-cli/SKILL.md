@@ -1,24 +1,24 @@
 ---
 name: meetings-cli
-description: Query Anarlog/hyprnote meeting sessions — search transcripts and summaries with semantic search, list sessions, show notes/summaries/action items, and extract speaker utterances. Use when the user asks about meeting content, action items, decisions, or what was discussed in a specific meeting.
+description: Query Anarlog/hyprnote meeting sessions — full-text search (BM25) and optional semantic search (cosine similarity) across transcripts and summaries, list sessions, show notes/summaries/action items, and extract speaker utterances. Use when the user asks about meeting content, action items, decisions, or what was discussed in a specific meeting.
 ---
 
 # Meetings CLI
 
-A CLI tool for querying Anarlog (formerly hyprnote) meeting sessions stored locally. Provides semantic search across meeting notes, summaries, and transcripts, plus speaker diarization that the official anarlog CLI lacks.
+A CLI tool for querying Anarlog (formerly hyprnote) meeting sessions stored locally. Provides FTS5 full-text search across meeting notes, summaries, and transcripts with BM25 ranking, plus speaker diarization that the official anarlog CLI lacks.
 
 ## Prerequisites
 
 - `meetings` binary on PATH (or at `target/release/meetings` in the repo)
 - Reads from Anarlog's `app.db` SQLite database at `~/Library/Application Support/hyprnote/app.db` (override with `--db-path`)
-- Index must be built before searching: `meetings index`
+- FTS index lives at `~/.meetings-cli/index.db` — built incrementally, no model download needed
 
 ## When to Use
 
 - User asks "what was discussed in..." or "find meetings about..."
 - User wants action items, decisions, or notes from meetings
 - User asks about specific people or topics in meetings
-- User wants to search across meeting transcripts semantically
+- User wants to search across meeting transcripts
 - User references "that meeting with X" or "the Senior Helpers call"
 
 ## Commands
@@ -57,29 +57,32 @@ meetings speakers "Senior Helpers" --json
 ```
 Returns JSON array of `{channel, start_ms, end_ms, text, speaker_label}`.
 
-### Index sessions (must run before search, re-run when new sessions added)
+### Index sessions (incremental — only new/changed sessions are re-indexed)
 ```bash
 meetings index
 ```
-Downloads ONNX embedding model on first run (~130MB). Indexes all sessions into `~/.meetings-cli/index.bin`. Chunks include notes, summaries, and transcript segments.
+Builds/syncs the FTS5 index at `~/.meetings-cli/index.db`. First run indexes all sessions (~1s). Subsequent runs only add/update changed sessions and clean up deleted ones. No model download, no CPU spike.
 
-### Semantic search across all sessions
-
-**IMPORTANT: Always run `meetings index` before `meetings search`.** The index is a static snapshot — it does not auto-refresh when new meetings are added. Re-indexing takes seconds and ensures search covers the latest sessions.
-
+### Full-text search across all sessions
 ```bash
-meetings index && meetings search "action items for hiring" --json --top-k 5
+meetings search "action items for hiring" --json --top-k 5
+meetings search "how to automate onboarding" --semantic --json --top-k 5
 ```
-Returns JSON array of `{rank, score, session_id, title, chunk_type, text, start_ms, end_ms}`.
+Returns JSON array of `{rank, score, session_id, title, chunk_type, text, snippet, start_ms, end_ms}`.
 
 - `chunk_type`: `"note"` (human notes), `"summary"` (AI summary), or `"transcript"` (audio segment)
-- `score`: cosine similarity (0-1, higher = more relevant)
+- `score`: BM25 relevance score (FTS5) or cosine similarity 0-1 (semantic)
+- `snippet`: text excerpt with `>>>`/`<<<` markers around matched terms (FTS5) or word-truncated preview (semantic)
 - `start_ms`/`end_ms`: time offset in transcript (null for note/summary chunks)
+
+**Two search modes:**
+- Default (no flag): FTS5 full-text search with BM25 ranking. Millisecond queries, keyword matching with Porter stemming.
+- `--semantic`: Cosine similarity over bge-small-en-v1.5 embeddings. Better for conceptual queries like "how did we feel about the acquisition" where exact keywords don't appear. First query loads the model (~1s cached), subsequent queries use pre-computed embeddings.
 
 ## Agent Workflow
 
 1. **Find relevant meetings**: `meetings list --json` (or `--query "topic"`) to get session IDs and titles
-2. **Semantic search**: `meetings index && meetings search "<query>" --json --top-k 10` — always index first to ensure fresh results, then search across notes, summaries, and transcripts
+2. **Search**: `meetings search "<query>" --json --top-k 10` for keyword matching, or `meetings search "<query>" --semantic --json --top-k 10` for conceptual matching. MCP auto-syncs the index.
 3. **Read full details**: `meetings show "<title>"` for the note, AI summary, and action items
 4. **See who said what**: `meetings speakers "<title>" --json` for timestamped utterances
 
@@ -87,8 +90,10 @@ Returns JSON array of `{rank, score, session_id, title, chunk_type, text, start_
 
 - Always use `--json` for parseable output
 - Title matching is case-insensitive substring — `meetings show "senior helpers"` works
-- Run `meetings index` once before first search, and again after new sessions are added
-- The search uses local ONNX embeddings (bge-small-en-v1.5) — no API calls needed
-- `show` now surfaces AI summaries separately from human notes — use it to get both
+- Default search uses SQLite FTS5 with BM25 ranking and Porter stemming — milliseconds, no model load
+- `--semantic` uses bge-small-en-v1.5 embeddings (cached after first model load). Better for conceptual queries
+- MCP server caches the embedding model in memory — loads once, serves all subsequent semantic searches
+- Indexing is incremental for both FTS5 and embeddings — only new/changed sessions are processed
+- `show` surfaces AI summaries separately from human notes — use it to get both
 - For "find action items from X meeting" → `show` displays structured action items; `search` finds relevant context across all sessions
-- This CLI reads the same `app.db` as the official `anarlog` CLI but adds semantic search + speaker diarization that anarlog lacks
+- This CLI reads the same `app.db` as the official `anarlog` CLI but adds full-text search + speaker diarization that anarlog lacks
