@@ -1612,6 +1612,11 @@ dependencies = [
  "clap",
  "dirs",
  "fastembed",
+<<<<<<< HEAD
+=======
+ "rayon",
+ "reqwest",
+>>>>>>> c5ff396 (feat: add give_feedback MCP tool + feedback snippet)
  "rmcp",
  "rusqlite",
  "serde",

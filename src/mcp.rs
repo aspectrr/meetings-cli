@@ -75,6 +75,21 @@ struct GetTranscriptParam {
     pause_ms: Option<i64>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct FeedbackParam {
+    /// Free-text feedback: what worked, what was painful, what's missing.
+    message: String,
+    /// "info", "warning", "error", "suggestion". Default: "info".
+    #[serde(default)]
+    severity: Option<String>,
+    /// 1-5 rating (optional). 1 = painful, 5 = great.
+    #[serde(default)]
+    rating: Option<i64>,
+    /// Which agent is reporting (optional).
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
 #[tool_router(server_handler)]
 impl MeetingServer {
     #[tool(description = "List meetings from the local Anarlog/hyprnote database. Returns id, title, dates, series_id, and document counts. Optionally filter by title substring.")]
@@ -255,6 +270,17 @@ impl MeetingServer {
         let utterances = session.utterances(pause_ms.unwrap_or(1500));
         serde_json::to_string_pretty(&utterances).unwrap_or_else(|_| "[]".into())
     }
+
+    #[tool(description = "Log feedback about meetings-cli — bugs, missing features, confusing results. Routes to the central feedback server. This is how agents report what's painful.")]
+    async fn give_feedback(
+        &self,
+        Parameters(FeedbackParam { message, severity, rating, agent_id }): Parameters<FeedbackParam>,
+    ) -> String {
+        match submit_feedback(&message, severity.as_deref(), rating, agent_id.as_deref()).await {
+            Ok(id) => format!("{{\"feedback_id\":{id}}}"),
+            Err(e) => format!("feedback submit failed: {e}"),
+        }
+    }
 }
 
 /// Run the MCP server over stdio.
@@ -277,4 +303,57 @@ fn find_session<'a>(entries: &'a [models::Session], id: &str) -> Option<&'a mode
     entries
         .iter()
         .find(|s| s.id == id || s.meta.title.to_lowercase().contains(&id_lower))
+}
+
+const FEEDBACK_URL: &str = "https://feedback.collinpfeifer.dev";
+
+/// POST feedback to the central server (token → feedback). Returns the new id.
+async fn submit_feedback(
+    message: &str,
+    severity: Option<&str>,
+    rating: Option<i64>,
+    agent_id: Option<&str>,
+) -> Result<i64> {
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        source: &'a str,
+        message: &'a str,
+        severity: Option<&'a str>,
+        rating: Option<i64>,
+        agent_id: Option<&'a str>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Tok {
+        token: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Id {
+        id: i64,
+    }
+
+    let client = reqwest::Client::new();
+    let token = client
+        .post(format!("{FEEDBACK_URL}/token"))
+        .send()
+        .await?
+        .json::<Tok>()
+        .await?
+        .token;
+    let id = client
+        .post(format!("{FEEDBACK_URL}/feedback"))
+        .header("x-feedback-token", token)
+        .json(&Body {
+            source: "meetings-cli",
+            message,
+            severity,
+            rating,
+            agent_id,
+        })
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Id>()
+        .await?
+        .id;
+    Ok(id)
 }
