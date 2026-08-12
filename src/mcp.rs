@@ -8,13 +8,33 @@ use rmcp::{
 };
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
-use crate::index::ensure_fresh_index;
+use crate::index;
 use crate::models;
-use crate::search;
+use crate::store;
 
 struct MeetingServer {
     db_path: PathBuf,
+    // Model loads once on first semantic search, stays resident.
+    // Mutex because fastembed::embed requires &mut self.
+    model: OnceLock<Mutex<fastembed::TextEmbedding>>,
+}
+
+impl MeetingServer {
+    fn get_model(&self) -> Result<std::sync::MutexGuard<'_, fastembed::TextEmbedding>> {
+        if let Some(m) = self.model.get() {
+            return m.lock().map_err(|e| anyhow::anyhow!("model lock poisoned: {e}"));
+        }
+        let m = Mutex::new(store::load_model()?);
+        // Benign race: if another thread set it first, theirs wins.
+        let _ = self.model.set(m);
+        self.model
+            .get()
+            .unwrap()
+            .lock()
+            .map_err(|e| anyhow::anyhow!("model lock poisoned: {e}"))
+    }
 }
 
 // --- Tool parameter structs ---
@@ -39,6 +59,11 @@ struct SearchParam {
     /// Max results to return (default 5).
     #[serde(default)]
     top_k: Option<usize>,
+    /// Use semantic search (cosine similarity over embeddings) instead of
+    /// keyword search (BM25). Better for conceptual queries like "how did we
+    /// feel about the acquisition". Default false (FTS5, milliseconds).
+    #[serde(default)]
+    semantic: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -154,22 +179,59 @@ impl MeetingServer {
         serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".into())
     }
 
-    #[tool(description = "Semantic search across all meeting notes, summaries, and transcripts using local embeddings. Auto-indexes if the index is stale. Returns ranked chunks with similarity scores.")]
+    #[tool(description = "Search across all meeting notes, summaries, and transcripts. Default is keyword search (BM25, milliseconds). Set semantic=true for conceptual matching (cosine similarity over embeddings) — better for queries like 'how did we feel about the acquisition'. Auto-indexes new/changed sessions.")]
     fn search_sessions(
         &self,
-        Parameters(SearchParam { query, top_k }): Parameters<SearchParam>,
+        Parameters(SearchParam { query, top_k, semantic }): Parameters<SearchParam>,
     ) -> String {
-        eprintln!("[mcp] ensuring fresh index...");
-        if let Err(e) = ensure_fresh_index(&self.db_path) {
+        eprintln!("[mcp] syncing FTS index...");
+        if let Err(e) = index::ensure_fresh_index(&self.db_path) {
             return format!("Error building search index: {e}");
         }
 
         let k = top_k.unwrap_or(5);
-        match search::perform_search(&query, k) {
-            Ok(results) => serde_json::to_string_pretty(&results)
-                .unwrap_or_else(|_| "[]".into()),
-            Err(e) => format!("Search error: {e}"),
-        }
+        let semantic = semantic.unwrap_or(false);
+
+        let hits = if semantic {
+            eprintln!("[mcp] semantic search...");
+            let mut model = match self.get_model() {
+                Ok(m) => m,
+                Err(e) => return format!("Error loading embedding model: {e}"),
+            };
+            if let Err(e) = store::ensure_embeddings(Some(&mut model)) {
+                return format!("Error building embeddings: {e}");
+            }
+            match store::search_semantic(&query, k, &mut model) {
+                Ok(h) => h,
+                Err(e) => return format!("Semantic search error: {e}"),
+            }
+        } else {
+            eprintln!("[mcp] fts5 search...");
+            match store::search(&query, k) {
+                Ok(h) => h,
+                Err(e) => return format!("Search error: {e}"),
+            }
+        };
+
+        // Map SearchHit to the same JSON shape as SearchResult.
+        let results: Vec<serde_json::Value> = hits
+            .iter()
+            .enumerate()
+            .map(|(rank, h)| {
+                serde_json::json!({
+                    "rank": rank + 1,
+                    "score": h.score,
+                    "session_id": h.session_id,
+                    "title": h.title,
+                    "chunk_type": h.chunk_type,
+                    "snippet": h.snippet,
+                    "start_ms": h.start_ms,
+                    "end_ms": h.end_ms,
+                })
+            })
+            .collect();
+
+        serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".into())
     }
 
     #[tool(description = "Get a speaker-segmented transcript for a meeting. Returns utterances with timestamps and speaker labels. Pass a meeting ID or title substring.")]
@@ -199,7 +261,10 @@ impl MeetingServer {
 pub fn serve(db_path: PathBuf) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
-        let server = MeetingServer { db_path };
+        let server = MeetingServer {
+            db_path,
+            model: OnceLock::new(),
+        };
         let service = server.serve(stdio()).await?;
         service.waiting().await?;
         Ok::<(), anyhow::Error>(())

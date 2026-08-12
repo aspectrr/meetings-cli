@@ -60,6 +60,9 @@ enum Commands {
         /// Output as JSON
         #[arg(long)]
         json: bool,
+        /// Use semantic search (cosine similarity) instead of keyword search (BM25)
+        #[arg(long)]
+        semantic: bool,
     },
     /// List utterances (speaker segments) from a session
     Speakers {
@@ -219,8 +222,8 @@ fn main() -> Result<()> {
         Commands::Index { segment_ms } => {
             index::run_index(&db_path, segment_ms)?;
         }
-        Commands::Search { query, top_k, json } => {
-            search::run_search(&query, top_k, json)?;
+        Commands::Search { query, top_k, json, semantic } => {
+            search::run_search(&query, top_k, json, semantic)?;
         }
         Commands::Speakers { id, pause_ms, json } => {
             let entries = models::load_sessions(&db_path)?;
