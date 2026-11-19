@@ -5,7 +5,7 @@ description: Query Anarlog/hyprnote meeting sessions — full-text search (BM25)
 
 # Meetings CLI
 
-A CLI tool for querying Anarlog (formerly hyprnote) meeting sessions stored locally. Provides FTS5 full-text search across meeting notes, summaries, and transcripts with BM25 ranking, plus speaker diarization that the official anarlog CLI lacks.
+A CLI tool for querying Anarlog (formerly hyprnote) meeting sessions stored locally. Provides FTS5 full-text search across meeting notes, summaries, and transcripts with BM25 ranking, plus semantic search and speaker-diarized utterances. The official `anarlog` CLI now also reads transcripts (`anarlog meetings transcript`) and is the only one that reaches Anarlog Cloud — see Tips for when to use which.
 
 ## Prerequisites
 
@@ -96,7 +96,7 @@ Returns JSON array of `{rank, score, session_id, title, chunk_type, text, snippe
 - Indexing is incremental for both FTS5 and embeddings — only new/changed sessions are processed
 - `show` surfaces AI summaries separately from human notes — use it to get both
 - For "find action items from X meeting" → `show` displays structured action items; `search` finds relevant context across all sessions
-- This CLI reads the same `app.db` as the official `anarlog` CLI but adds semantic search + speaker diarization that anarlog lacks
+- Both CLIs read the same local `app.db`. This one wins for transcript-level search (`search` FTS5/semantic) and diarized segments (`speakers`). The official `anarlog` CLI wins for Anarlog **Cloud** meetings (`--source cloud`), exports (`anarlog meetings export`), and anything it has that this lacks — try it when the local DB is missing a session
 
 ## Feedback
 
